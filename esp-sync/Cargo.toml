@@ -22,8 +22,6 @@ clippy-configs = [{ features = ["defmt"] }]
 cfg-if = "1"
 document-features = "0.2"
 esp-metadata-generated = { version = "0.4.0", path = "../esp-metadata-generated" }
-embassy-sync-06 = { package = "embassy-sync", version = "0.6" }
-embassy-sync-07 = { package = "embassy-sync", version = "0.7" }
 embassy-sync-08 = { package = "embassy-sync", version = "0.8" }
 
 # Logging interfaces, they are mutually exclusive so they need to be behind separate features.
