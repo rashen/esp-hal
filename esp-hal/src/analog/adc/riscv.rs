@@ -72,6 +72,8 @@ where
         let mut adc_min: u16 = u16::MAX;
         let mut adc_sum: u32 = 0;
 
+        let sar_power = SarPowerGuard::new();
+
         ADCX::enable_vdef(true);
 
         // Start sampling
@@ -85,6 +87,7 @@ where
             ADCX::set_init_code(0);
 
             // Trigger ADC sampling
+            sar_power.force_on();
             ADCX::start_onetime_sample();
 
             // Wait until ADC sampling is done
@@ -286,12 +289,101 @@ impl super::CalibrationAccess for crate::peripherals::ADC2<'_> {
     }
 }
 
+/// Keeps the SAR powered while a radio is running.
+///
+/// Radio initialization hands SAR power to the PHY's power detector (PWDET), which powers the SAR
+/// down between its own measurements - conversions then saturate. Like ESP-IDF, the driver
+/// overrides that through `PWDET_CONF` while the ADC is in use, and hands control back to the
+/// power detector when the last guard drops. On the other RISC-V chips the power detector does not
+/// control the SAR, so this does nothing there.
+///
+/// Backport of upstream esp-hal #6412.
+///
+/// See `s_sar_power_acquire` in
+/// <https://github.com/espressif/esp-idf/blob/v6.1/components/esp_hw_support/port/esp32c6/sar_periph_ctrl.c>
+struct SarPowerGuard;
+
+cfg_if::cfg_if! {
+    if #[cfg(any(esp32c5, esp32c6, esp32h2))] {
+        static SAR_POWER_REFS: esp_sync::NonReentrantMutex<u8> =
+            esp_sync::NonReentrantMutex::new(0);
+
+        impl SarPowerGuard {
+            fn new() -> Self {
+                SAR_POWER_REFS.with(|refs| *refs += 1);
+                Self
+            }
+
+            /// Forces the SAR on.
+            ///
+            /// Radio initialization rewrites `PWDET_CONF`, so this has to run before every
+            /// conversion rather than once when the guard is created.
+            fn force_on(&self) {
+                SAR_POWER_REFS.with(|_| force_sar_power(true));
+            }
+        }
+
+        impl Drop for SarPowerGuard {
+            fn drop(&mut self) {
+                SAR_POWER_REFS.with(|refs| {
+                    *refs -= 1;
+                    if *refs == 0 {
+                        force_sar_power(false);
+                    }
+                });
+            }
+        }
+
+        /// Sets or releases the power detector's override of SAR power.
+        ///
+        /// `PWDET_CONF` is clocked by the modem front-end APB clock, which the radio gates while
+        /// its PHY is off, and writes are dropped while it is gated. The clock is enabled only
+        /// around the write, so the radio finds it the way it left it. Callers hold
+        /// `SAR_POWER_REFS`, a critical section, which keeps the radio from reconfiguring the
+        /// clock in between.
+        ///
+        /// See `sar_ctrl_ll_set_power_mode_from_pwdet` in
+        /// <https://github.com/espressif/esp-idf/blob/v6.1/components/hal/esp32c6/include/hal/sar_ctrl_ll.h>
+        fn force_sar_power(force: bool) {
+            // The PACs do not describe the power detector.
+            const PWDET_CONF: *mut u32 = 0x600A_0810 as *mut u32;
+            const SAR_POWER_FORCE: u32 = 1 << 24;
+            const SAR_POWER_CNTL: u32 = 1 << 23;
+
+            let clk_conf1 = crate::peripherals::MODEM_SYSCON::regs().clk_conf1();
+            let fe_apb_clock_enabled = clk_conf1.read().clk_fe_apb_en().bit();
+            clk_conf1.modify(|_, w| w.clk_fe_apb_en().set_bit());
+
+            unsafe {
+                let conf = PWDET_CONF.read_volatile();
+                let conf = if force {
+                    conf | SAR_POWER_FORCE | SAR_POWER_CNTL
+                } else {
+                    conf & !SAR_POWER_FORCE
+                };
+                PWDET_CONF.write_volatile(conf);
+            }
+
+            clk_conf1.modify(|_, w| w.clk_fe_apb_en().bit(fe_apb_clock_enabled));
+        }
+    } else {
+        impl SarPowerGuard {
+            fn new() -> Self {
+                Self
+            }
+
+            fn force_on(&self) {}
+        }
+    }
+}
+
 /// Analog-to-Digital Converter peripheral driver.
 pub struct Adc<'d, ADCX, Dm: crate::DriverMode> {
     _adc: ADCX,
     attenuations: [Option<Attenuation>; NUM_ATTENS],
     active_channel: Option<u8>,
     _guard: GenericPeripheralGuard<{ Peripheral::ApbSarAdc as u8 }>,
+    sar_power: SarPowerGuard,
     _phantom: PhantomData<(Dm, &'d mut ())>,
 }
 
@@ -303,6 +395,7 @@ where
     /// initialize the ADC for use
     pub fn new(adc_instance: ADCX, config: AdcConfig<ADCX>) -> Self {
         let guard = GenericPeripheralGuard::new();
+        let sar_power = SarPowerGuard::new();
 
         APB_SARADC::regs().ctrl().modify(|_, w| unsafe {
             w.start_force().set_bit();
@@ -316,6 +409,7 @@ where
             attenuations: config.attenuations,
             active_channel: None,
             _guard: guard,
+            sar_power,
             _phantom: PhantomData,
         }
     }
@@ -335,6 +429,7 @@ where
             attenuations: self.attenuations,
             active_channel: self.active_channel,
             _guard: self._guard,
+            sar_power: self.sar_power,
             _phantom: PhantomData,
         }
     }
@@ -377,6 +472,7 @@ where
             let channel = self.active_channel.unwrap();
             let attenuation = self.attenuations[channel as usize].unwrap() as u8;
             ADCX::config_onetime_sample(channel, attenuation);
+            self.sar_power.force_on();
             ADCX::start_onetime_sample();
 
             // see https://github.com/espressif/esp-idf/blob/b4268c874a4cf8fcf7c0c4153cffb76ad2ddda4e/components/hal/adc_oneshot_hal.c#L105-L107
@@ -384,6 +480,7 @@ where
             #[cfg(esp32c6)]
             {
                 crate::rom::ets_delay_us(40);
+                self.sar_power.force_on();
                 ADCX::start_onetime_sample();
             }
         }
@@ -481,6 +578,7 @@ where
             attenuations: self.attenuations,
             active_channel: self.active_channel,
             _guard: self._guard,
+            sar_power: self.sar_power,
             _phantom: PhantomData,
         }
     }
@@ -507,6 +605,7 @@ where
 
         let attenuation = self.attenuations[channel as usize].unwrap() as u8;
         ADCX::config_onetime_sample(channel, attenuation);
+        self.sar_power.force_on();
         ADCX::start_onetime_sample();
 
         // Wait for ADC to finish conversion and get value

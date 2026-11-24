@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ADC one-shot readings on the ESP32-C5, ESP32-C6 and ESP32-H2 are no longer wrong while a radio is running (backport of #6412)
 
 ### Removed
 
