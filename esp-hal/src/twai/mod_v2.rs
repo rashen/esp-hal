@@ -129,16 +129,9 @@ use procmacros::handler;
 
 use self::filter::{Filter, FilterType};
 use crate::{
-    Async,
-    Blocking,
-    DriverMode,
+    Async, Blocking, DriverMode,
     gpio::{
-        DriveMode,
-        InputConfig,
-        InputSignal,
-        OutputConfig,
-        OutputSignal,
-        Pull,
+        DriveMode, InputConfig, InputSignal, OutputConfig, OutputSignal, Pull,
         interconnect::{PeripheralInput, PeripheralOutput},
     },
     interrupt::InterruptHandler,
@@ -1813,10 +1806,7 @@ mod asynch {
                 while let Ok(err) = self.twai.async_state().err_queue.try_receive() {
                     match err {
                         TwaiError::ErrorWarnLimit => warn!("Error warning limit reached"),
-                        TwaiError::ArbitrationLost => {
-                            // TODO: This is an error related to transmitting, not receiving
-                            debug!("Arbitration lost");
-                        }
+                        TwaiError::ArbitrationLost => {}
                         TwaiError::DataOverrun => {
                             warn!("Data overrun in RX buffer");
                             // Clear data overrun flag
@@ -1826,9 +1816,7 @@ mod asynch {
                                 .write(|w| w.cdo().set_bit());
                         }
                         TwaiError::BitRateShifted => warn!("Bit rate shifted"),
-                        TwaiError::DataReadError => {
-                            warn!("Failed reading TWAI frame")
-                        }
+                        TwaiError::DataReadError => {}
                         _ => {}
                     };
                 }
