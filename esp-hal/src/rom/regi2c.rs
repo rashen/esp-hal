@@ -1,4 +1,14 @@
+use esp_sync::RawMutex;
+
 use crate::soc::regi2c::{regi2c_read, regi2c_write};
+
+/// Serialises access to the internal analog I2C bus.
+///
+/// A transaction spans several bus master registers, and the bus is shared with
+/// other users such as the radio PHY, so it must not be interleaved with another
+/// transaction. The lock is reentrant so a read-modify-write can hold it across
+/// both transactions.
+pub(crate) static REGI2C_LOCK: RawMutex = RawMutex::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -14,12 +24,12 @@ impl RegI2cMaster {
 
     #[allow(unused)]
     pub fn write(&self, reg: u8, data: u8) {
-        regi2c_write(self.master, self.host_id, reg, data);
+        REGI2C_LOCK.lock(|| regi2c_write(self.master, self.host_id, reg, data));
     }
 
     #[allow(unused)]
     pub fn read(&self, reg: u8) -> u8 {
-        regi2c_read(self.master, self.host_id, reg)
+        REGI2C_LOCK.lock(|| regi2c_read(self.master, self.host_id, reg))
     }
 }
 
@@ -69,13 +79,14 @@ impl RawRegI2cField {
 
     #[allow(unused)]
     pub fn write_field(&self, data: u8) {
-        let bits = self.register.read();
-
         let unwritten_bits = (!(u32::MAX << self.lsb) | (u32::MAX << (self.msb + 1))) as u8;
         let data_mask = !(u32::MAX << (self.msb - self.lsb + 1)) as u8;
         let data_bits = (data & data_mask) << self.lsb;
 
-        self.register.write_reg((bits & unwritten_bits) | data_bits);
+        REGI2C_LOCK.lock(|| {
+            let bits = self.register.read();
+            self.register.write_reg((bits & unwritten_bits) | data_bits);
+        });
     }
 }
 

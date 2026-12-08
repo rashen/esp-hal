@@ -1,6 +1,11 @@
+use core::cell::Cell;
+
+use esp_sync::RestoreState;
+
 use crate::{
     peripherals::{I2C_ANA_MST, MODEM_LPCON},
-    rom::regi2c::{RawRegI2cField, RegI2cMaster, RegI2cRegister, define_regi2c},
+    ram,
+    rom::regi2c::{REGI2C_LOCK, RawRegI2cField, RegI2cMaster, RegI2cRegister, define_regi2c},
 };
 
 define_regi2c! {
@@ -208,4 +213,46 @@ pub(crate) fn regi2c_write(block: u8, _host_id: u8, reg_add: u8, data: u8) {
     });
 
     while I2C_ANA_MST::regs().i2c_ctrl(master).read().busy().bit() {}
+}
+
+/// The PHY's hold on [`REGI2C_LOCK`]: its nesting depth and the token of the outermost
+/// acquisition. Only accessed while holding the lock.
+struct PhyRegI2cLock {
+    depth: Cell<u32>,
+    token: Cell<u32>,
+}
+
+// Safety: the fields are only accessed while holding `REGI2C_LOCK`.
+unsafe impl Sync for PhyRegI2cLock {}
+
+static PHY_REGI2C_LOCK: PhyRegI2cLock = PhyRegI2cLock {
+    depth: Cell::new(0),
+    token: Cell::new(0),
+};
+
+// The PHY library brackets its analog I2C transactions with these hooks, but only provides
+// weak no-op definitions. Like ESP-IDF, override them so that the PHY and esp-hal take the same
+// lock; otherwise their transactions interleave and corrupt each other.
+
+#[ram]
+#[unsafe(no_mangle)]
+extern "C" fn phy_i2c_enter_critical() {
+    let token = unsafe { REGI2C_LOCK.acquire() };
+    let depth = PHY_REGI2C_LOCK.depth.get();
+    if depth == 0 {
+        PHY_REGI2C_LOCK.token.set(token.inner());
+    }
+    PHY_REGI2C_LOCK.depth.set(depth + 1);
+}
+
+#[ram]
+#[unsafe(no_mangle)]
+extern "C" fn phy_i2c_exit_critical() {
+    let depth = PHY_REGI2C_LOCK.depth.get() - 1;
+    PHY_REGI2C_LOCK.depth.set(depth);
+    if depth == 0 {
+        unsafe {
+            REGI2C_LOCK.release(RestoreState::new(PHY_REGI2C_LOCK.token.get()));
+        }
+    }
 }
